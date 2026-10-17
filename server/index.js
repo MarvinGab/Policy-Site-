@@ -9,7 +9,7 @@ import nodemailer from "nodemailer";
 import cookieParser from "cookie-parser";
 import path from "path";
 import fs from "fs";
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { fileURLToPath } from "url";
 import { createClient } from "@supabase/supabase-js";
 import { ORG_TEMPLATE } from "./org-template.js";
@@ -4746,7 +4746,58 @@ app.get("/api/policy-documents", requireOrgAccess, async (req, res) => {
 
 const PROTECTED_FILE_CACHE_TTL_MS = 5 * 60 * 1000;
 const PROTECTED_FILE_CACHE_MAX = 25;
+const PROTECTED_FILE_CACHE_MAX_BYTES = 150 * 1024 * 1024;
 const protectedFileCache = new Map(); // file_path → { buffer, pages, expires }
+let protectedFileCacheBytes = 0;
+
+const evictProtectedFile = (filePath) => {
+  const entry = protectedFileCache.get(filePath);
+  if (!entry) return;
+  protectedFileCacheBytes -= entry.buffer.length;
+  protectedFileCache.delete(filePath);
+};
+
+// Rasterising is CPU-heavy; cap how many pages render at once so a burst of
+// scrolling (or abuse) can't starve the rest of the server.
+const MAX_CONCURRENT_RENDERS = 3;
+let activeRenders = 0;
+const renderQueue = [];
+const withRenderSlot = async (task) => {
+  if (activeRenders >= MAX_CONCURRENT_RENDERS) {
+    await new Promise((resolve) => renderQueue.push(resolve));
+  }
+  activeRenders += 1;
+  try {
+    return await task();
+  } finally {
+    activeRenders -= 1;
+    renderQueue.shift()?.();
+  }
+};
+
+const countPdfPages = async (entry) => {
+  if (!entry.pages) {
+    const { PDFParse } = await import("pdf-parse");
+    const parser = new PDFParse({ data: new Uint8Array(entry.buffer) });
+    try {
+      entry.pages = (await parser.getInfo()).total;
+    } finally {
+      await parser.destroy();
+    }
+  }
+  return entry.pages;
+};
+
+// Keyed per signed-in user, not IP: HRMS employees often share an office IP.
+// An 11-page policy is 12 requests, so this leaves plenty of headroom.
+const viewerLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 240,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => (req.session?.user?.id ? `user:${req.session.user.id}` : ipKeyGenerator(req.ip)),
+  message: "Too many document requests. Please slow down.",
+});
 
 const loadProtectedDocument = async (req, documentId) => {
   const { data: doc, error } = await supabase
@@ -4760,6 +4811,7 @@ const loadProtectedDocument = async (req, documentId) => {
 
   const cached = protectedFileCache.get(doc.file_path);
   if (cached && cached.expires > Date.now()) return { doc, entry: cached };
+  evictProtectedFile(doc.file_path);
 
   const { data: blob, error: downloadError } = await supabase.storage
     .from("policy-files")
@@ -4771,10 +4823,17 @@ const loadProtectedDocument = async (req, documentId) => {
     pages: null,
     expires: Date.now() + PROTECTED_FILE_CACHE_TTL_MS,
   };
-  protectedFileCache.delete(doc.file_path);
-  protectedFileCache.set(doc.file_path, entry);
-  while (protectedFileCache.size > PROTECTED_FILE_CACHE_MAX) {
-    protectedFileCache.delete(protectedFileCache.keys().next().value);
+  // Evict oldest-first until both the entry count and the byte budget fit.
+  // A file bigger than the whole budget is served but never cached.
+  if (entry.buffer.length <= PROTECTED_FILE_CACHE_MAX_BYTES) {
+    protectedFileCache.set(doc.file_path, entry);
+    protectedFileCacheBytes += entry.buffer.length;
+    while (
+      protectedFileCache.size > PROTECTED_FILE_CACHE_MAX ||
+      protectedFileCacheBytes > PROTECTED_FILE_CACHE_MAX_BYTES
+    ) {
+      evictProtectedFile(protectedFileCache.keys().next().value);
+    }
   }
   return { doc, entry };
 };
@@ -4785,7 +4844,7 @@ const setProtectedHeaders = (res) => {
   res.setHeader("Content-Disposition", "inline");
 };
 
-app.get("/api/policy-documents/:documentId/view", requireOrgAccess, async (req, res) => {
+app.get("/api/policy-documents/:documentId/view", requireOrgAccess, viewerLimiter, async (req, res) => {
   try {
     const loaded = await loadProtectedDocument(req, req.params.documentId);
     if (!loaded) return res.status(404).send("Document not found.");
@@ -4794,16 +4853,7 @@ app.get("/api/policy-documents/:documentId/view", requireOrgAccess, async (req, 
     setProtectedHeaders(res);
 
     if (mime === "application/pdf") {
-      if (!entry.pages) {
-        const { PDFParse } = await import("pdf-parse");
-        const parser = new PDFParse({ data: new Uint8Array(entry.buffer) });
-        try {
-          entry.pages = (await parser.getInfo()).total;
-        } finally {
-          await parser.destroy();
-        }
-      }
-      return res.json({ type: "pdf", pages: entry.pages });
+      return res.json({ type: "pdf", pages: await countPdfPages(entry) });
     }
 
     if (mime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") {
@@ -4825,7 +4875,7 @@ app.get("/api/policy-documents/:documentId/view", requireOrgAccess, async (req, 
   }
 });
 
-app.get("/api/policy-documents/:documentId/pages/:page", requireOrgAccess, async (req, res) => {
+app.get("/api/policy-documents/:documentId/pages/:page", requireOrgAccess, viewerLimiter, async (req, res) => {
   const page = Number.parseInt(req.params.page, 10);
   if (!Number.isInteger(page) || page < 1) return res.status(400).send("Invalid page.");
   try {
@@ -4834,14 +4884,16 @@ app.get("/api/policy-documents/:documentId/pages/:page", requireOrgAccess, async
     if (inferMimeFromPath(loaded.doc.file_path) !== "application/pdf") {
       return res.status(415).send("Not a PDF document.");
     }
+    if (page > (await countPdfPages(loaded.entry))) return res.status(404).send("Page not found.");
     const { PDFParse } = await import("pdf-parse");
-    const parser = new PDFParse({ data: new Uint8Array(loaded.entry.buffer) });
-    let shot;
-    try {
-      shot = await parser.getScreenshot({ partial: [page], desiredWidth: 1400, imageBuffer: true, imageDataUrl: false });
-    } finally {
-      await parser.destroy();
-    }
+    const shot = await withRenderSlot(async () => {
+      const parser = new PDFParse({ data: new Uint8Array(loaded.entry.buffer) });
+      try {
+        return await parser.getScreenshot({ partial: [page], desiredWidth: 1400, imageBuffer: true, imageDataUrl: false });
+      } finally {
+        await parser.destroy();
+      }
+    });
     const image = shot?.pages?.[0]?.data;
     if (!image) return res.status(404).send("Page not found.");
     setProtectedHeaders(res);
