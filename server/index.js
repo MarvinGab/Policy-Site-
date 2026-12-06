@@ -7,6 +7,7 @@ import multer from "multer";
 import bcrypt from "bcryptjs";
 import nodemailer from "nodemailer";
 import cookieParser from "cookie-parser";
+import compression from "compression";
 import path from "path";
 import fs from "fs";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
@@ -125,6 +126,7 @@ class SupabaseSessionStore extends session.Store {
   }
 
   async destroy(sid, callback) {
+    this.lastTouched.delete(sid);
     try {
       const { error } = await supabase.from("app_sessions").delete().eq("sid", sid);
       return callback(error || null);
@@ -133,10 +135,28 @@ class SupabaseSessionStore extends session.Store {
     }
   }
 
+  // rolling: true makes express-session call touch() on every response that
+  // didn't change the session. Writing the row each time added a Supabase
+  // upsert to every request, and the response waits for it. Extending the
+  // expiry at most once per SESSION_TOUCH_INTERVAL_MS per session is enough:
+  // the stored expiry lags the cookie by at most that interval.
   async touch(sid, sess, callback) {
+    const now = Date.now();
+    const last = this.lastTouched.get(sid) || 0;
+    if (now - last < SESSION_TOUCH_INTERVAL_MS) return callback(null);
+    this.lastTouched.set(sid, now);
+    if (this.lastTouched.size > 10000) {
+      for (const [key, at] of this.lastTouched) {
+        if (now - at >= SESSION_TOUCH_INTERVAL_MS) this.lastTouched.delete(key);
+      }
+    }
     return this.set(sid, sess, callback);
   }
+
+  lastTouched = new Map();
 }
+
+const SESSION_TOUCH_INTERVAL_MS = 10 * 60 * 1000;
 
 const app = express();
 app.disable("x-powered-by");
@@ -145,12 +165,9 @@ const upload = multer({
   limits: { fileSize: 25 * 1024 * 1024 },
 });
 
-// 12mb covers base64-encoded tile images (a 9mb PNG balloons to ~12mb in base64).
-// Multer-handled multipart uploads aren't gated by this — they have their own
-// limit set at upload() construction time.
-app.use(express.json({ limit: "12mb" }));
-app.use(express.urlencoded({ extended: true, limit: "12mb" }));
-app.use(cookieParser());
+// gzip text responses (HTML, CSS, JS, JSON). Images and fonts are already
+// compressed and are skipped by the default filter.
+app.use(compression());
 
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -161,6 +178,44 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+
+// Images and fonts rarely change, so browsers may reuse them for a week.
+// Scripts, styles and components are not versioned by filename, so they are
+// revalidated on every load (a cheap 304 via ETag) to pick up deploys at once.
+const LONG_CACHE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".woff", ".woff2"]);
+const staticOptions = {
+  dotfiles: "deny",
+  fallthrough: false,
+  setHeaders: (res, filePath) => {
+    if (!IS_PRODUCTION) {
+      res.setHeader("Cache-Control", "no-store");
+      return;
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    res.setHeader(
+      "Cache-Control",
+      LONG_CACHE_EXTENSIONS.has(ext) ? "public, max-age=604800" : "no-cache"
+    );
+  },
+};
+
+// Static assets are served BEFORE the session store, the subdomain lookup and
+// the HRMS frame-ancestors lookup: none of them apply to a CSS/JS/image file,
+// and each one is a Supabase round trip that used to delay every asset.
+// Only browser assets are public. Never expose the repository root: doing so
+// makes server source, SQL, tests, package metadata, and .git reachable.
+app.use("/app", express.static(path.join(rootDir, "app"), staticOptions));
+app.use("/Images", express.static(path.join(rootDir, "Images"), staticOptions));
+
+// 12mb covers base64-encoded tile images (a 9mb PNG balloons to ~12mb in base64).
+// Multer-handled multipart uploads aren't gated by this — they have their own
+// limit set at upload() construction time.
+app.use(express.json({ limit: "12mb" }));
+app.use(express.urlencoded({ extended: true, limit: "12mb" }));
+app.use(cookieParser());
 
 const getOriginHeader = (req) => req.get("origin") || "";
 
@@ -316,9 +371,6 @@ const requireCsrfToken = (req, res, next) => {
 
 app.use(requireCsrfToken);
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(__dirname, "..");
-
 // Subdomain middleware: looks at the hostname, pulls out the leading label
 // (e.g. "trio" from "trio.localhost"), and resolves it to a company row.
 // Attaches `req.company` for downstream handlers. Null on the root domain.
@@ -333,18 +385,66 @@ const getSubdomainSlug = (hostname) => {
   return null;
 };
 
+// Short-lived in-memory caches for the two lookups that run on every page and
+// API request. Writes in this process clear them at once (see
+// invalidateOrgCaches); the TTL bounds staleness if several server instances
+// run side by side.
+const ORG_LOOKUP_TTL_MS = Number(process.env.ORG_LOOKUP_TTL_MS || 30 * 1000);
+const companyBySlugCache = new Map(); // slug -> { value, expires }
+const frameSettingsCache = new Map(); // companyId -> { value, expires }
+
+const readCache = (cache, key) => {
+  const hit = cache.get(key);
+  if (!hit) return undefined;
+  if (hit.expires <= Date.now()) {
+    cache.delete(key);
+    return undefined;
+  }
+  return hit.value;
+};
+
+const writeCache = (cache, key, value) => {
+  cache.set(key, { value, expires: Date.now() + ORG_LOOKUP_TTL_MS });
+};
+
+const invalidateOrgCaches = () => {
+  companyBySlugCache.clear();
+  frameSettingsCache.clear();
+};
+
+const getCompanyBySlug = async (slug) => {
+  const cached = readCache(companyBySlugCache, slug);
+  if (cached !== undefined) return cached;
+  const { data, error } = await supabase
+    .from("companies")
+    .select("id, name, slug, access_mode, theme_id, logo_url, portal_name, login_background_color, login_background_image_url")
+    .eq("slug", slug)
+    .maybeSingle();
+  if (error) throw error;
+  writeCache(companyBySlugCache, slug, data || null);
+  return data || null;
+};
+
+// Only what the frame-ancestors header needs; the launch secret stays out of
+// this cache and is always read fresh by getOrgHrmsSettings.
+const getFrameSettings = async (companyId) => {
+  const cached = readCache(frameSettingsCache, companyId);
+  if (cached !== undefined) return cached;
+  const settings = await getOrgHrmsSettings(companyId);
+  const value = settings ? { enabled: settings.enabled === true, allowed_origin: settings.allowed_origin || "" } : null;
+  writeCache(frameSettingsCache, companyId, value);
+  return value;
+};
+
 app.use(async (req, res, next) => {
   const slug = getSubdomainSlug(req.hostname);
   req.companySlug = slug;
   req.company = null;
   if (slug) {
     try {
-      const { data } = await supabase
-        .from("companies")
-        .select("id, name, slug, access_mode, theme_id, logo_url, portal_name, login_background_color, login_background_image_url")
-        .eq("slug", slug)
-        .maybeSingle();
-      if (data) req.company = data;
+      const company = await getCompanyBySlug(slug);
+      // Copy so a handler mutating req.company can't alter the cached row.
+      if (company) req.company = { ...company };
     } catch (error) {
       console.error("Subdomain lookup failed:", error);
     }
@@ -358,7 +458,7 @@ app.use(async (req, res, next) => {
   let allowedOrigin = "";
   if (companyId) {
     try {
-      const settings = await getOrgHrmsSettings(companyId);
+      const settings = await getFrameSettings(companyId);
       if (settings?.enabled) allowedOrigin = normalizeOrigin(settings.allowed_origin || "");
     } catch (error) {
       console.error("HRMS frame settings lookup failed:", error);
@@ -411,19 +511,6 @@ const escapeHtml = (value = "") =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
-
-const staticOptions = {
-  dotfiles: "deny",
-  fallthrough: false,
-  setHeaders: (res) => {
-    if (!IS_PRODUCTION) res.setHeader("Cache-Control", "no-store");
-  },
-};
-
-// Only browser assets are public. Never expose the repository root: doing so
-// makes server source, SQL, tests, package metadata, and .git reachable.
-app.use("/app", express.static(path.join(rootDir, "app"), staticOptions));
-app.use("/Images", express.static(path.join(rootDir, "Images"), staticOptions));
 
 const PUBLIC_PAGES = new Set([
   "index.html",
@@ -1978,6 +2065,7 @@ app.post("/api/admin/orgs", requireSuperAdmin, async (req, res) => {
     .insert({ name, slug, access_token: generateAccessToken() })
     .select("id, name, slug, access_token, created_at")
     .single();
+  invalidateOrgCaches();
   if (error) {
     console.error("Create org failed:", error);
     return res.status(500).send(error.message || "Failed to create organization.");
@@ -2910,17 +2998,23 @@ app.get("/api/org/policies", requireOrgAccess, async (req, res) => {
       company = data;
     }
     if (!company) return res.status(404).send("Organization not found.");
-    const modules = await fetchOrgDashboard(req.orgCompanyId, {
-      ensureTemplate: true,
-      includeHidden: req.query.include_hidden === "1",
-    });
-    const stats = await getPolicyStats({ companyId: req.orgCompanyId, modules });
     // The display mode has to travel on this response: it decides what an
     // employee sees, but /api/org/settings is manager-only, so the employee
     // page cannot ask for it directly. Scoped to req.orgCompanyId like
     // everything else here, so it can't leak across organizations.
+    // Independent queries run together; only the stats need the modules.
+    const [{ modules, stats }, policyDisplayMode] = await Promise.all([
+      fetchOrgDashboard(req.orgCompanyId, {
+        ensureTemplate: true,
+        includeHidden: req.query.include_hidden === "1",
+      }).then(async (modules) => ({
+        modules,
+        stats: await getPolicyStats({ companyId: req.orgCompanyId, modules }),
+      })),
+      getPolicyDisplayMode(req.orgCompanyId),
+    ]);
     return res.json({
-      org: { ...company, policy_display_mode: await getPolicyDisplayMode(req.orgCompanyId) },
+      org: { ...company, policy_display_mode: policyDisplayMode },
       modules,
       stats,
     });
@@ -3919,6 +4013,7 @@ app.patch("/api/org/settings", requireOrgManager, async (req, res) => {
     .eq("id", req.orgCompanyId)
     .select("access_mode, policy_display_mode, slug, name, theme_id, logo_url, portal_name, login_background_color, login_background_image_url")
     .maybeSingle();
+  invalidateOrgCaches();
   if (error) {
     if (isMissingColumnError(error)) {
       return res
@@ -4025,6 +4120,7 @@ app.put("/api/org/hrms-settings", requireSuperAdmin, async (req, res) => {
       .update({ access_mode: enabled ? "hrms_link" : "standalone" })
       .eq("id", companyId),
   ]);
+  invalidateOrgCaches();
   if (settingsError || companyUpdateError) {
     console.error("Save HRMS settings failed:", settingsError || companyUpdateError);
     return res.status(500).send("Failed to save HRMS settings. Run server/schema.sql if this database is not migrated.");
@@ -4067,6 +4163,7 @@ app.post("/api/org/hrms-settings/rotate", requireSuperAdmin, async (req, res) =>
     },
     { onConflict: "company_id" }
   );
+  invalidateOrgCaches();
   if (error) return res.status(500).send("Failed to rotate HRMS secret.");
   return res.json({
     org: company,
@@ -4467,6 +4564,7 @@ app.delete("/api/admin/orgs/:id", requireSuperAdmin, async (req, res) => {
   }
 
   const { error } = await supabase.from("companies").delete().eq("id", orgId);
+  invalidateOrgCaches();
   if (error) {
     console.error("Delete org failed:", error);
     return res.status(500).send(error.message || "Failed to delete organization.");

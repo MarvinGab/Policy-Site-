@@ -1,12 +1,26 @@
-import "./security.js?v=header-slim-20260803-1";
-import { initAuth } from "./auth.js?v=header-slim-20260803-1";
-import { initHeader } from "./header.js?v=header-slim-20260803-1";
-import { initModules } from "./modules.js?v=header-slim-20260803-1";
-import { initPolicyRender } from "./policy-render.js?v=header-slim-20260803-1";
-import { initReveal } from "./reveal.js?v=header-slim-20260803-1";
-import { initState } from "./state.js?v=header-slim-20260803-1";
-import { initAdmin } from "./admin.js?v=header-slim-20260803-1";
-import { initChatbot } from "./chatbot.js?v=header-slim-20260803-1";
+// Import URLs must match the ones other modules use (no "?v=" suffix):
+// "./modules.js?v=x" and "./modules.js" are two different modules to the
+// browser, so a mismatch downloads and runs the file twice. Fresh code after a
+// deploy comes from the server's revalidating Cache-Control instead.
+import "./security.js";
+import { initAuth } from "./auth.js";
+import { initHeader } from "./header.js";
+import { initReveal } from "./reveal.js";
+import { initState } from "./state.js";
+
+// Page-specific code is loaded only on the page that uses it, so the login
+// page no longer downloads the admin console, the chatbot and the policy
+// viewer. The downloads start at once and run alongside the auth check.
+const PAGE_MODULES = {
+  policies: ["policy-render", "modules", "chatbot"],
+  "policy-admin": ["admin"],
+};
+const loadPageModules = (page) => {
+  const names = PAGE_MODULES[page] || [];
+  return Promise.all(names.map((name) => import(`./${name}.js`))).then((loaded) =>
+    Object.assign({}, ...loaded)
+  );
+};
 
 const loadComponents = async () => {
   const includes = Array.from(document.querySelectorAll("[data-include]"));
@@ -172,8 +186,11 @@ const applyDashboardAccessMode = async (page, session) => {
 };
 
 const bootstrap = async () => {
-  await loadComponents();
   const page = document.body?.dataset.page || "landing";
+  const pageModulesPromise = loadPageModules(page);
+  // Don't surface a rejection before we await it below.
+  pageModulesPromise.catch(() => {});
+  await loadComponents();
   hydrateHeader(page);
   hydrateFooter(page);
   initState();
@@ -186,12 +203,13 @@ const bootstrap = async () => {
   // anything the rail render needs. Keeping the await here adds ~300ms of
   // unnecessary serial latency before policy-render starts its own fetch.
   applyDashboardAccessMode(page, authState.session);
-  initPolicyRender();
+  const { initPolicyRender, initModules, initAdmin, initChatbot } = await pageModulesPromise;
+  initPolicyRender?.();
   initReveal();
-  initModules();
-  initAdmin();
+  initModules?.();
+  initAdmin?.();
   if (page === "policies") {
-    initChatbot();
+    initChatbot?.();
   }
 };
 
