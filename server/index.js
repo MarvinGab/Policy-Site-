@@ -403,9 +403,28 @@ const readCache = (cache, key) => {
   return hit.value;
 };
 
+// Keys come from the request (the Host header's subdomain), so the caches
+// must stay bounded: past the cap, expired entries are swept and then the
+// oldest entries (Map keeps insertion order) are dropped.
+const ORG_LOOKUP_CACHE_MAX = 1000;
 const writeCache = (cache, key, value) => {
-  cache.set(key, { value, expires: Date.now() + ORG_LOOKUP_TTL_MS });
+  const now = Date.now();
+  if (cache.size >= ORG_LOOKUP_CACHE_MAX) {
+    for (const [cachedKey, entry] of cache) {
+      if (entry.expires <= now) cache.delete(cachedKey);
+    }
+    for (const cachedKey of cache.keys()) {
+      if (cache.size < ORG_LOOKUP_CACHE_MAX) break;
+      cache.delete(cachedKey);
+    }
+  }
+  cache.delete(key);
+  cache.set(key, { value, expires: now + ORG_LOOKUP_TTL_MS });
 };
+
+// A subdomain that can't be an org slug is answered without a lookup or a
+// cache entry.
+const ORG_SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 const invalidateOrgCaches = () => {
   companyBySlugCache.clear();
@@ -413,6 +432,7 @@ const invalidateOrgCaches = () => {
 };
 
 const getCompanyBySlug = async (slug) => {
+  if (!ORG_SLUG_PATTERN.test(slug)) return null;
   const cached = readCache(companyBySlugCache, slug);
   if (cached !== undefined) return cached;
   const { data, error } = await supabase
