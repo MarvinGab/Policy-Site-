@@ -7,14 +7,16 @@
 
 import { buildDirectView, initDirectView } from "./direct-view.js";
 
+// 360px-wide WebP copies of the original 1536px PNGs (2.4 MB each → ~15 KB).
+// The icons are never shown wider than 170px.
 const ICON_BY_SLUG = {
-  "doing-the-right-thing": "/Images/ChatGPT Image Jan 13, 2026, 03_46_37 PM.png",
-  "health-care-safety": "/Images/ChatGPT Image Jan 13, 2026, 03_32_07 PM.png",
-  "learning-performance": "/Images/ChatGPT Image Jan 13, 2026, 03_56_51 PM.png",
-  "life-at-work": "/Images/ChatGPT Image Jan 13, 2026, 04_52_55 PM.png",
-  "pay-perks-security": "/Images/ChatGPT Image Jan 13, 2026, 05_05_11 PM.png",
-  "time-away": "/Images/ChatGPT Image Jan 13, 2026, 05_12_06 PM.png",
-  "tools-allowance": "/Images/ChatGPT Image Jan 13, 2026, 05_23_38 PM.png",
+  "doing-the-right-thing": "/Images/modules/doing-the-right-thing.webp",
+  "health-care-safety": "/Images/modules/health-care-safety.webp",
+  "learning-performance": "/Images/modules/learning-performance.webp",
+  "life-at-work": "/Images/modules/life-at-work.webp",
+  "pay-perks-security": "/Images/modules/pay-perks-security.webp",
+  "time-away": "/Images/modules/time-away.webp",
+  "tools-allowance": "/Images/modules/tools-allowance.webp",
 };
 
 // SessionStorage key for the rail data, scoped per org via hostname so
@@ -179,7 +181,7 @@ const buildPolicyRail = (modules) => {
               ${escapeHtml(module.name)}
               <span class="rail-meta">${policies.length} ${policies.length === 1 ? "policy" : "policies"}</span>
             </span>
-            ${icon ? `<img class="rail-icon" src="${icon}" alt="" aria-hidden="true" />` : ""}
+            ${icon ? `<img class="rail-icon" src="${icon}" alt="" aria-hidden="true" decoding="async" />` : ""}
           </button>
           <div class="flyout">
             <ul class="module-list">
